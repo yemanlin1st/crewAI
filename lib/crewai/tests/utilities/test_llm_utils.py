@@ -2,7 +2,7 @@ import os
 from typing import Any
 from unittest.mock import patch
 
-from crewai.cli.constants import DEFAULT_LLM_MODEL
+from crewai.constants import DEFAULT_LLM_MODEL
 from crewai.llm import LLM
 from crewai.llms.base_llm import BaseLLM
 from crewai.utilities.llm_utils import create_llm
@@ -23,6 +23,49 @@ def test_create_llm_with_valid_model_string() -> None:
         assert llm.model == "gpt-4o"
 
 
+def test_create_llm_with_config_dict() -> None:
+    with patch.dict(os.environ, {}, clear=True):
+        llm = create_llm(
+            llm_value={
+                "model": "llama3",
+                "provider": "ollama",
+                "temperature": 0.2,
+                "base_url": "http://localhost:11434",
+            }
+        )
+
+    assert isinstance(llm, BaseLLM)
+    assert llm.model == "llama3"
+    assert llm.provider == "ollama"
+    assert llm.temperature == 0.2
+    assert llm.base_url == "http://localhost:11434/v1"
+
+
+@pytest.mark.parametrize(
+    ("model_key", "model_value"),
+    [
+        ("model_name", "llama3"),
+        ("deployment_name", "custom-deployment"),
+    ],
+)
+def test_create_llm_with_config_dict_model_aliases(
+    model_key: str,
+    model_value: str,
+) -> None:
+    with patch.dict(os.environ, {}, clear=True):
+        llm = create_llm(
+            llm_value={
+                model_key: model_value,
+                "provider": "ollama",
+                "base_url": "http://localhost:11434",
+            }
+        )
+
+    assert isinstance(llm, BaseLLM)
+    assert llm.model == model_value
+    assert llm.provider == "ollama"
+
+
 def test_create_llm_with_invalid_model_string() -> None:
     with patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}, clear=True):
         # For invalid model strings, create_llm succeeds but call() fails with API error
@@ -30,7 +73,6 @@ def test_create_llm_with_invalid_model_string() -> None:
         assert llm is not None
         assert isinstance(llm, BaseLLM)
 
-        # The error should occur when making the actual API call
         # We expect some kind of API error (NotFoundError, etc.)
         with pytest.raises(Exception):  # noqa: B017
             llm.call(messages=[{"role": "user", "content": "Hello, world!"}])
@@ -102,7 +144,7 @@ def test_create_llm_with_partial_attributes() -> None:
         llm = create_llm(llm_value=obj)
         assert isinstance(llm, BaseLLM)
         assert llm.model == "gpt-4o"
-        assert llm.temperature is None  # Should handle missing attributes gracefully
+        assert llm.temperature is None
 
 
 def test_create_llm_with_invalid_type() -> None:
@@ -113,16 +155,17 @@ def test_create_llm_with_invalid_type() -> None:
         assert isinstance(llm, BaseLLM)
         assert llm.model == "42"
 
-        # The error should occur when making the actual API call
         with pytest.raises(Exception):  # noqa: B017
             llm.call(messages=[{"role": "user", "content": "Hello, world!"}])
 
 
 def test_create_llm_openai_missing_api_key() -> None:
-    """Test that create_llm raises error when OpenAI API key is missing"""
+    """Credentials are validated lazily: `create_llm` succeeds, and the
+    descriptive error only surfaces when the client is actually built."""
     with patch.dict(os.environ, {}, clear=True):
+        llm = create_llm(llm_value="gpt-4o")
         with pytest.raises((ValueError, ImportError)) as exc_info:
-            create_llm(llm_value="gpt-4o")
+            llm._get_sync_client()
 
         error_message = str(exc_info.value).lower()
         assert "openai_api_key" in error_message or "api_key" in error_message

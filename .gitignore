@@ -30,3 +30,6 @@ chromadb-*.lock
 .crewai/memory
 blogs/*
 secrets/*
+UNKNOWN.egg-info/
+demos/*
+.crewai/*

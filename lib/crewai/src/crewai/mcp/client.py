@@ -8,6 +8,7 @@ import logging
 import sys
 import time
 from typing import Any, NamedTuple, TypeVar
+from urllib.parse import urlparse
 
 from typing_extensions import Self
 
@@ -40,7 +41,6 @@ class _MCPToolResult(NamedTuple):
     is_error: bool
 
 
-# MCP Connection timeout constants (in seconds)
 MCP_CONNECTION_TIMEOUT = 30  # Increased for slow servers
 MCP_TOOL_EXECUTION_TIMEOUT = 30
 MCP_DISCOVERY_TIMEOUT = 30  # Increased for slow servers
@@ -48,9 +48,12 @@ MCP_MAX_RETRIES = 3
 
 _T = TypeVar("_T")
 
-# Simple in-memory cache for MCP tool schemas (duration: 5 minutes)
 _mcp_schema_cache: dict[str, tuple[list[dict[str, Any]], float]] = {}
 _cache_ttl = 300  # 5 minutes
+
+
+def _server_name_from_url(url: str) -> str:
+    return urlparse(url).hostname or url
 
 
 class MCPClient:
@@ -96,7 +99,6 @@ class MCPClient:
         self.discovery_timeout = discovery_timeout
         self.max_retries = max_retries
         self.cache_tools_list = cache_tools_list
-        # self._logger = logger or logging.getLogger(__name__)
         self._session: Any = None
         self._initialized = False
         self._exit_stack = AsyncExitStack()
@@ -125,12 +127,12 @@ class MCPClient:
             server_url = None
             transport_type = self.transport.transport_type.value
         elif isinstance(self.transport, HTTPTransport):
-            server_name = self.transport.url
             server_url = self.transport.url
+            server_name = _server_name_from_url(server_url)
             transport_type = self.transport.transport_type.value
         elif isinstance(self.transport, SSETransport):
-            server_name = self.transport.url
             server_url = self.transport.url
+            server_name = _server_name_from_url(server_url)
             transport_type = self.transport.transport_type.value
         else:
             server_name = "Unknown MCP Server"
@@ -152,11 +154,9 @@ class MCPClient:
         if self.connected:
             return self
 
-        # Get server info for events
         server_name, server_url, transport_type = self._get_server_info()
         is_reconnect = self._was_connected
 
-        # Emit connection started event
         started_at = datetime.now()
         crewai_event_bus.emit(
             self,
@@ -177,16 +177,14 @@ class MCPClient:
             # Always enter transport context via exit stack (it handles already-connected state)
             await self._exit_stack.enter_async_context(self.transport)
 
-            # Create ClientSession with transport streams
             self._session = ClientSession(
                 self.transport.read_stream,
                 self.transport.write_stream,
             )
 
-            # Enter the session's async context manager via exit stack
             await self._exit_stack.enter_async_context(self._session)
 
-            # Initialize the session (required by MCP protocol)
+            # MCP protocol requires session.initialize() before any other request
             try:
                 await asyncio.wait_for(
                     self._session.initialize(),
@@ -391,23 +389,19 @@ class MCPClient:
         if not self.connected:
             await self.connect()
 
-        # Check cache if enabled
         use_cache = use_cache if use_cache is not None else self.cache_tools_list
         if use_cache:
             cache_key = self._get_cache_key("tools")
             if cache_key in _mcp_schema_cache:
                 cached_data, cache_time = _mcp_schema_cache[cache_key]
                 if time.time() - cache_time < _cache_ttl:
-                    # Logger removed - return cached data
                     return cached_data
 
-        # List tools with timeout and retries
         tools = await self._retry_operation(
             self._list_tools_impl,
             timeout=self.discovery_timeout,
         )
 
-        # Cache results if enabled
         if use_cache:
             cache_key = self._get_cache_key("tools")
             _mcp_schema_cache[cache_key] = (tools, time.time())
@@ -441,7 +435,27 @@ class MCPClient:
             arguments: Tool arguments.
 
         Returns:
-            Tool execution result.
+            Tool execution result content. The ``isError`` flag is dropped;
+            use :meth:`call_tool_result` when the caller needs it.
+        """
+        return (await self.call_tool_result(tool_name, arguments)).content
+
+    async def call_tool_result(
+        self, tool_name: str, arguments: dict[str, Any] | None = None
+    ) -> _MCPToolResult:
+        """Call a tool and return its content together with the ``isError`` flag.
+
+        MCP servers report a failed tool as a *successful* JSON-RPC response
+        carrying ``isError: true``. Callers that only take the content cannot
+        tell that apart from a normal result, which is how a failed step ends
+        up looking like a successful one.
+
+        Args:
+            tool_name: Name of the tool to call.
+            arguments: Tool arguments.
+
+        Returns:
+            The content string plus whether the server flagged it as an error.
         """
         if not self.connected:
             await self.connect()
@@ -449,10 +463,8 @@ class MCPClient:
         arguments = arguments or {}
         cleaned_arguments = self._clean_tool_arguments(arguments)
 
-        # Get server info for events
         server_name, server_url, transport_type = self._get_server_info()
 
-        # Emit tool execution started event
         started_at = datetime.now()
         crewai_event_bus.emit(
             self,
@@ -505,7 +517,7 @@ class MCPClient:
                     ),
                 )
 
-            return tool_result.content
+            return tool_result
         except Exception as e:
             failed_at = datetime.now()
             error_type = (
@@ -542,34 +554,28 @@ class MCPClient:
         cleaned: dict[str, Any] = {}
 
         for key, value in arguments.items():
-            # Skip None values
             if value is None:
                 continue
 
-            # Fix sources array format: convert ["web"] to [{"type": "web"}]
+            # Normalize sources from ["web"] to [{"type": "web"}]
             if key == "sources" and isinstance(value, list):
                 fixed_sources = []
                 for item in value:
                     if isinstance(item, str):
-                        # Convert string to object format
                         fixed_sources.append({"type": item})
                     elif isinstance(item, dict):
-                        # Already in correct format
                         fixed_sources.append(item)
                     else:
-                        # Keep as is if unknown format
                         fixed_sources.append(item)
                 if fixed_sources:
                     cleaned[key] = fixed_sources
                 continue
 
-            # Recursively clean nested dictionaries
             if isinstance(value, dict):
                 nested_cleaned = self._clean_tool_arguments(value)
                 if nested_cleaned:  # Only add if not empty
                     cleaned[key] = nested_cleaned
             elif isinstance(value, list):
-                # Clean list items
                 cleaned_list = []
                 for item in value:
                     if isinstance(item, dict):
@@ -581,7 +587,6 @@ class MCPClient:
                 if cleaned_list:
                     cleaned[key] = cleaned_list
             else:
-                # Keep primitive values
                 cleaned[key] = value
 
         return cleaned
@@ -597,7 +602,6 @@ class MCPClient:
 
         is_error = getattr(result, "isError", False) or False
 
-        # Extract result content
         if hasattr(result, "content") and result.content:
             if isinstance(result.content, list) and len(result.content) > 0:
                 content_item = result.content[0]
